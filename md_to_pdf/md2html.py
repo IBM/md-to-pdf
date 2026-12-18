@@ -76,28 +76,62 @@ def convert_blockquotes(html):
 
     return '\n'.join(result)
 
+LIST_ITEM_RE = re.compile(r'^( *)(- |(\d+)\. )(.*)')
+
+def _indent(line):
+    """Number of leading spaces on a line"""
+    return len(line) - len(line.lstrip(' '))
+
+def _continues_list(lines, i, stack):
+    """True if non-item line i belongs to the open list (CommonMark-style continuation).
+
+    A non-blank line continues the list when it is indented deeper than the
+    outermost list marker. A blank line continues it when the next non-blank
+    line is another list item or such an indented continuation line.
+    """
+    line = lines[i]
+    if line.strip():
+        return _indent(line) > stack[0][0]
+    for nxt in lines[i + 1:]:
+        if nxt.strip():
+            return bool(LIST_ITEM_RE.match(nxt)) or _indent(nxt) > stack[0][0]
+    return False
+
 def convert_lists(html):
     """Convert markdown lists to HTML with proper nesting and task list support"""
     lines = html.split('\n')
     result = []
-    stack = []  # ponytail: (indent, tag) stack — no class needed for this state
+    stack = []  # ponytail: (indent, tag) stack — each open list has an open <li>
 
-    def close_all():
-        while stack:
+    def close_lists_from(indent):
+        """Close every open list whose marker is indented at least this far"""
+        while stack and stack[-1][0] >= indent:
+            result.append('</li>')
             result.append(f'</{stack.pop()[1]}>')
 
-    for line in lines:
-        m = re.match(r'^( *)(- |\d+\. )(.*)', line)
+    def open_list(tag, indent, number):
+        start = f' start="{number}"' if tag == 'ol' and number != 1 else ''
+        result.append(f'<{tag}{start}>')
+        stack.append((indent, tag))
+
+    for i, line in enumerate(lines):
+        m = LIST_ITEM_RE.match(line)
         if not m:
-            if stack:
-                result.append('</li>')
-                close_all()
+            if stack and _continues_list(lines, i, stack):
+                # Continuation (paragraph, table, code block) of the item
+                # whose marker is indented less than this line
+                if line.strip():
+                    close_lists_from(_indent(line))
+                result.append(line)
+                continue
+            close_lists_from(0)
             result.append(line)
             continue
 
         indent = len(m.group(1))
         tag = 'ul' if m.group(2) == '- ' else 'ol'
-        content = m.group(3)
+        number = int(m.group(3)) if m.group(3) else 1
+        content = m.group(4)
 
         # Task list checkbox
         task = re.match(r'^\[(x| )\] (.*)', content, re.IGNORECASE)
@@ -106,26 +140,19 @@ def convert_lists(html):
             content = f'<input type="checkbox" disabled{checked}> {task.group(2)}'
 
         # Close deeper levels
-        while stack and stack[-1][0] > indent:
-            result.append(f'</{stack.pop()[1]}>')
-            if stack:
-                result.append('</li>')
+        close_lists_from(indent + 1)
 
         if not stack or indent > stack[-1][0]:
-            result.append(f'<{tag}>')
-            stack.append((indent, tag))
+            open_list(tag, indent, number)
         elif stack[-1][1] != tag:
-            result.append(f'</{stack.pop()[1]}>')
-            result.append(f'<{tag}>')
-            stack.append((indent, tag))
+            close_lists_from(indent)
+            open_list(tag, indent, number)
         else:
             result.append('</li>')
 
         result.append(f'<li>{content}')
 
-    if stack:
-        result.append('</li>')
-        close_all()
+    close_lists_from(0)
 
     return '\n'.join(result)
 
@@ -389,7 +416,10 @@ def convert(md_file, generate_toc_flag=False, toc_depth=3, toc_title="Table of C
 
     # Convert tables
     def convert_table(match):
-        lines = match.group(0).strip().split('\n')
+        # Tables may be indented (e.g. inside a list item); keep the indent
+        # on the generated HTML so convert_lists() sees it as a continuation
+        indent = re.match(r'[ \t]*', match.group(0)).group(0)
+        lines = [line.strip() for line in match.group(0).strip().split('\n')]
         if len(lines) < 3:
             return match.group(0)
 
@@ -409,9 +439,11 @@ def convert(md_file, generate_toc_flag=False, toc_depth=3, toc_title="Table of C
                     html_table += f'<td>{c}</td>\n'
                 html_table += '</tr>\n'
         html_table += '</tbody>\n</table>'
-        return html_table
+        return '\n'.join(indent + row for row in html_table.split('\n'))
 
-    table_pattern = r'^\|[^\n]+\|\n\|[\s:\-\|]+\|\n(?:\|[^\n]+\|\n?)+'
+    # Rows may be indented and may have trailing whitespace after the last |
+    table_pattern = (r'^[ \t]*\|[^\n]+\|[ \t]*\n[ \t]*\|[\s:\-\|]+\|[ \t]*\n'
+                     r'(?:[ \t]*\|[^\n]+\|[ \t]*\n?)+')
     html = re.sub(table_pattern, convert_table, html, flags=re.MULTILINE)
 
     # Phase 3: Convert inline elements
